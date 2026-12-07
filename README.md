@@ -76,8 +76,6 @@ cloudcone systemd 服务全景（`systemctl list-unit-files | grep -E 'chatto|bo
 | `ehentai-torrent-bot.service` | inactive / disabled | 同上 |
 
 本服务当前运行实例（2026-12-07 记忆库升级后实测）：
-
-- 新版（commit `2fb98d0`）PID 20507，启动于 2026-12-07 06:05:48 EST，`active`
 - 启动日志：`记忆库: /root/chatto-ai-bot/memory.db (tools=开启, auto_consolidate=开启, every_n=12)`、`LLM: 开启`
 - LLM 走 `https://token.sensenova.cn/v1` + `sensenova-6.8-flash-lite`（复用 dafeiyu-bot 的
   `.env.dafeiyu` 里同一把 SenseNova key，仅在服务器侧复制，未进 git）；`max_tokens=2048`
@@ -97,10 +95,24 @@ cloudcone systemd 服务全景（`systemctl list-unit-files | grep -E 'chatto|bo
   会互相覆盖，属于正常现象；
 - `@ai` 是纯文本匹配，不解析 chatto 的富文本提及结构。
 
-## 联合按需长期记忆（无外部依赖）
+## 联合长期记忆（融合大肥鱼 DSH 范式 + 本地向量混合检索）
 
-升级版仅依赖 Python 标准库 `sqlite3`（WAL 模式，本地单文件 `memory.db`），不依赖任何外部数据库或第三方记忆服务：
+纯本地 SQLite（WAL 模式，零外部数据库/服务依赖），内置五项核心机制：
 
-- **房间近期上下文**：轮询到的每条房间消息都会持久化入库（抗每日 `16:25` 定时重启），`@ai` 时自动带入本房间近期对话（`RECENT_CONTEXT_LIMIT=15`）。
-- **三层联合记忆**：同一库内统一管理 `room`（房间记忆）、`user`（个人记忆，按 ID/昵称/别名解析）、`global`（跨房间共享基本事实），所有更新与删除均自动记入 `memory_history` 变更历史。
-- **LLM 按需调用**：提示词默认只附带轻量的 L0 键名目录，由 LLM 通过 `memory_search` / `memory_get` / `memory_upsert` / `memory_delete` / `memory_history` 工具在需要时自行检索或在聊天中实时覆盖更新；若端点不支持 `tools`，自动降级为中文分词检索注入。
+- **分类召回 + TTL**：`rule` 硬规则置顶常驻稳定前缀（保 Prompt Cache）；`fact`/`profile` 回复前由 `on_recall` 主动联合召回房间、发言人、提及群友与全局事实；`state` 临时状态带过期时间，过期自动隐身但留库不删。
+- **本地 SQLite 向量混合检索**：配置 `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL`（OpenAI 兼容 `/embeddings`）后，向量以 `float32 BLOB` 附带模型身份头直接存于 `memory.db`，查询时融合余弦相似度与词法打分；未配置或端点不支持（如 `token.sensenova.cn/v1` 无 `/v1/embeddings`）时自动静默降级为词法检索。
+- **确定性摘要回溯地图**：滑出 15 条近期窗口的旧消息压缩为摘要节点（`S#1`, `S#2`...），模型需要细节时调用 `memory_expand(summary_id)` 精确钻回原始 `room_messages`。
+- **作用域容量守卫**：每个房间/用户/全局默认上限 `MEMORY_SCOPE_CAP=40` 条，防止长期运行后键名无限膨胀。
+- **节流异步提炼**：`@ai` 回复后立即异步提炼；非 `@ai` 日常群聊按条数（`CONSOLIDATE_EVERY_N=12`）+ 时间间隔（`CONSOLIDATE_MIN_INTERVAL_SEC=60`）节流提炼，不阻塞主链路。
+
+## 测试与评测（零字符串匹配断言）
+
+```bash
+# 1) 离线单元测试（结构契约 + 确定性向量语义召回 + 节流/降级/重启持久化，无需联网）
+python3 -m unittest discover -s tests -v
+
+# 2) 真实 LLM 端到端评测（读取 .env，用 LLM-as-a-Judge 裁判跨重启记忆/更新/提炼）
+python3 tests/eval_live_llm.py
+```
+
+完整改动记录见 `changelog/2026-12-07-unified-memory.md`。

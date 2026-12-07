@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""chatto-ai-bot — 带显式双 Callback 长期记忆的纯 LLM Chatto @ai bot。
+"""chatto-ai-bot — 融合大肥鱼 (DSH) 记忆范式的纯 LLM + 本地 SQLite Chatto bot。
 
-纯本地 SQLite（WAL 模式，无任何外部数据库或第三方记忆服务）：
-  1. 回复前主动召回回调 (`on_recall`)：每次 @ai 必召回本房间长期记忆、发言人档案、
-     提及群友记忆与命中全局基本事实，不再赌模型会不会调工具；
-  2. 按需深度工具回调 (`MEMORY_TOOLS`)：模型如需查更早消息、其他房间或事实变更历史，
-     仍可在多轮循环中按需调用 memory_search / memory_get / memory_upsert / memory_history；
-  3. 对话后自动提炼回调 (`on_consolidate`)：@ai 回复后立即异步提炼，且非 @ai 的日常群聊
-     每攒满 CONSOLIDATE_EVERY_N 条消息自动后台提炼，实时更新房间/个人/全局基本事实并留史。
+零外部服务（仅 Python 标准库 sqlite3 + threading + requests）：
+  1. 分类差异化召回 (`on_recall`)：
+     - `rule` 硬规则置顶常驻系统提示（稳定前缀，利于 Prompt Cache 复用）；
+     - `fact`/`profile` 自动联合召回当前房间、发言人、提及群友与命中全局事实；
+     - `state` 临时状态带 TTL，过期自动隐身但留库不删；
+  2. 确定性回溯地图 (`room_summaries` + `memory_expand`)：
+     - 滑出 15 条近期窗口的旧消息自动压缩为带时间段的摘要节点（S#1, S#2...），
+       模型需要细节时按节点 ID 确定性钻回原始 `room_messages`；
+  3. 节流异步提炼回调 (`on_consolidate`)：
+     - `@ai` 回复后立即异步提炼；非 `@ai` 群聊按「条数满 N 且距上次满 T 秒」节流提炼；
+     - 单作用域硬上限守卫 (`MEMORY_SCOPE_CAP`)，防记忆键无限膨胀。
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ from typing import Any
 
 import requests
 
-from memory_store import MEMORY_TOOLS, MemoryStore, dispatch_memory_tool
+from memory_store import MEMORY_TOOLS, EmbeddingClient, MemoryStore, dispatch_memory_tool
 
 BOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -77,23 +81,26 @@ MAX_OUT_PER_MIN = int(os.environ.get("MAX_OUT_PER_MIN", "20"))
 AI_BASE_URL = os.environ.get("AI_BASE_URL", "").rstrip("/")
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
 AI_MODEL = os.environ.get("AI_MODEL", "")
-# 可选：记忆提炼回调单独指定更便宜/更快的模型（留空则复用 AI_MODEL）
 MEMORY_LLM_MODEL = os.environ.get("MEMORY_LLM_MODEL", "")
+EMBEDDING_BASE_URL = os.environ.get("EMBEDDING_BASE_URL", AI_BASE_URL).rstrip("/")
+EMBEDDING_API_KEY = os.environ.get("EMBEDDING_API_KEY", AI_API_KEY)
+EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "").strip()
 AI_SYSTEM_PROMPT = os.environ.get(
     "AI_SYSTEM_PROMPT",
     "你是群聊里的 AI 群友，回答要短，一两句话，不要客服腔、不要总结、不要列表。",
 )
 LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "600"))
 
-# 联合长期记忆与双 Callback 配置
+# 大肥鱼风格本地长期记忆配置
 MEMORY_DB_PATH = os.environ.get("MEMORY_DB_PATH", os.path.join(BOT_DIR, "memory.db"))
+MEMORY_SCOPE_CAP = int(os.environ.get("MEMORY_SCOPE_CAP", "40"))
 RECENT_CONTEXT_LIMIT = int(os.environ.get("RECENT_CONTEXT_LIMIT", "15"))
 RECALL_PER_SCOPE_LIMIT = int(os.environ.get("RECALL_PER_SCOPE_LIMIT", "8"))
 MAX_TOOL_ROUNDS = int(os.environ.get("MAX_TOOL_ROUNDS", "4"))
 ENABLE_MEMORY_TOOLS = os.environ.get("ENABLE_MEMORY_TOOLS", "1") == "1"
 ENABLE_AUTO_CONSOLIDATE = os.environ.get("ENABLE_AUTO_CONSOLIDATE", "1") == "1"
-# 非 @ai 日常群聊每攒够 N 条未提炼消息自动触发一次提炼回调（0 = 仅在 @ai 回复后触发）
 CONSOLIDATE_EVERY_N = int(os.environ.get("CONSOLIDATE_EVERY_N", "12"))
+CONSOLIDATE_MIN_INTERVAL_SEC = float(os.environ.get("CONSOLIDATE_MIN_INTERVAL_SEC", "60"))
 
 SEEN_CAP = 1500
 UA = (
@@ -108,18 +115,25 @@ if MENTION_NAMES:
         re.IGNORECASE,
     )
 
-CONSOLIDATE_SYSTEM_PROMPT = """你是群聊机器人的长期记忆提炼器。请阅读给定的近期群聊片段与已有记忆，只提取**真正值得长期保存**或**明确更新/推翻旧事实**的信息，输出严格 JSON。
+CONSOLIDATE_SYSTEM_PROMPT = """你是群聊机器人的长期记忆提炼器。请阅读给定的近期群聊片段与已有记忆，完成两件事并输出严格 JSON：
+1. 生成一句简短摘要 `summary`（不超过 80 字，概括这段对话核心话题/结论，用于后续确定性回溯原文；纯寒暄可留空字符串）。
+2. 提取**真正值得长期保存**或**明确更新/推翻旧事实**的操作列表 `operations`。
 
 分类规则：
-- scope="global"：跨房间共享的基本事实（服务器地址/端口、项目信息、公共约定、现实世界或社区基本事实等）。
-- scope="room"：仅属于当前房间的长期主题、群规、常用梗、正在推进的事项。
-- scope="user"：某个具体群友的长期信息（昵称/外号、所在地/时区、职业、长期偏好、人际关系等），target 填该用户的昵称或 ID。
+- scope: "global"（跨房间共享基本事实）| "room"（当前房间长期记忆）| "user"（具体某人的画像/偏好/经历，target 填该人昵称或 ID）
+- kind:
+  - "rule"：必须常驻遵守的硬性规则/房间约定
+  - "fact"：客观事实、配置、决定
+  - "profile"：个人画像、偏好、关系、经历
+  - "state"：有时效的临时状态（如临时端口、今天行程），务必设置 ttl_hours（如 24 或 72）
+- source_type: "stated"（当事人明确说出）或 "inferred"（从语境合理推断，不确定的不要瞎猜）
 
 严格要求：
-1. 一次性闲聊、寒暄、无信息量吐槽不要写入，没有值得更新的内容就返回 {"operations": []}。
-2. 如果新消息纠正了已有事实，必须复用原来的 key，用 action="upsert" 覆盖最新值；如果事实明确作废，用 action="delete"。
-3. 只输出合法 JSON，不要任何解释或多余文字，格式如下：
-{"operations": [{"action": "upsert", "scope": "global|room|user", "target": "仅user/其他room时填写，否则null", "key": "简短稳定键名", "value": "简洁事实内容", "tags": "可选关键词"}]}"""
+1. 一次性闲聊不要写入 operations；没有值得更新的记忆就返回 "operations": []。
+2. 新消息纠正了旧事实时，必须复用原来的 key，用 action="upsert" 覆盖；明确作废用 action="delete"。
+3. 若某作用域记忆接近上限，优先合并/覆盖旧键或删除过时键。
+4. 只输出合法 JSON，格式如下：
+{"summary": "一句话概括本段对话", "operations": [{"action": "upsert", "scope": "global|room|user", "kind": "rule|fact|profile|state", "target": null, "key": "稳定键名", "value": "简洁内容", "ttl_hours": null, "source_type": "stated", "tags": "可选标签"}]}"""
 
 logging.basicConfig(
     level=logging.INFO,
@@ -130,7 +144,6 @@ logger = logging.getLogger("chatto_ai_bot")
 
 
 def _parse_event_ts(event: dict[str, Any]) -> float:
-    """从 Chatto 事件中尽量解析出 Unix 时间戳，解析失败则回退当前时间。"""
     msg = (event.get("messagePosted") or {}).get("message") or {}
     for candidate in (event.get("createdAt"), msg.get("createdAt"), event.get("timestamp")):
         if isinstance(candidate, (int, float)) and candidate > 0:
@@ -145,7 +158,6 @@ def _parse_event_ts(event: dict[str, Any]) -> float:
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
-    """容错解析 LLM 返回的 JSON（自动剥离 markdown 代码块）。"""
     text = (raw or "").strip()
     if not text:
         return {}
@@ -291,7 +303,15 @@ class Bot:
         async_consolidate: bool = True,
     ) -> None:
         self.client = client or Chatto()
-        self.memory = memory or MemoryStore(MEMORY_DB_PATH)
+        if memory is not None:
+            self.memory = memory
+        else:
+            embedder = (
+                EmbeddingClient(EMBEDDING_BASE_URL, EMBEDDING_API_KEY, EMBEDDING_MODEL)
+                if EMBEDDING_MODEL
+                else None
+            )
+            self.memory = MemoryStore(MEMORY_DB_PATH, scope_cap=MEMORY_SCOPE_CAP, embedder=embedder)
         self.self_id = (self.client.user or {}).get("id", "")
         self.self_login = (self.client.user or {}).get("login", "")
         self.rooms: dict[str, dict] = {}
@@ -302,6 +322,7 @@ class Bot:
         self.stop = False
         self._tools_supported = ENABLE_MEMORY_TOOLS
         self._async_consolidate = async_consolidate
+        self._last_consolidate_ts: dict[str, float] = {}
         self._consolidate_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mem-consolidate")
 
     # ---------- 房间 ----------
@@ -338,7 +359,6 @@ class Bot:
         users: dict,
         consolidated: bool = False,
     ) -> tuple[str, str, str]:
-        """把每条房间消息持久化到 SQLite（无论是否 @ai）。"""
         msg = (ev.get("messagePosted") or {}).get("message") or {}
         if not msg:
             return "", "", ""
@@ -366,7 +386,6 @@ class Bot:
         return actor_id, actor_name, body
 
     def _bootstrap_room(self, room_id: str) -> None:
-        """把启动前已有消息标为已读和已归档，避免重启时重复提炼旧消息，同时立刻保留对话上下文。"""
         try:
             page = self.client.page_events(room_id, 20)
         except Exception as e:
@@ -384,7 +403,7 @@ class Bot:
         room = self.rooms.get(room_id) or {}
         return room.get("name") or room.get("kind", "?")
 
-    # ---------- Callback 1: 回复前主动召回 (on_recall) ----------
+    # ---------- Callback 1: 分类主动召回 + 回溯地图 (on_recall) ----------
 
     def on_recall(
         self,
@@ -392,8 +411,7 @@ class Bot:
         user_id: str,
         text: str,
         recent_messages: list[dict[str, Any]],
-    ) -> dict[str, list[dict[str, Any]]]:
-        """显式召回回调：每次回复前必执行，联合召回房间/发言人/提及群友/全局基本事实。"""
+    ) -> dict[str, Any]:
         recalled = self.memory.recall_for_turn(
             room_id=room_id,
             user_id=user_id,
@@ -403,19 +421,19 @@ class Bot:
             user_limit=RECALL_PER_SCOPE_LIMIT,
             global_limit=RECALL_PER_SCOPE_LIMIT,
         )
-        total = sum(len(v) for v in recalled.values())
         logger.info(
-            "on_recall [%s] 召回 %s 条长期记忆 (room=%s, speaker=%s, mentioned=%s, global=%s)",
+            "on_recall [%s] rules=%s room=%s speaker=%s mentioned=%s global=%s summaries=%s",
             self.room_name(room_id),
-            total,
+            len(recalled["pinned_rules"]),
             len(recalled["room_memories"]),
             len(recalled["speaker_memories"]),
             len(recalled["mentioned_user_memories"]),
             len(recalled["global_facts"]),
+            len(recalled["summary_map"]),
         )
         return recalled
 
-    # ---------- Callback 2: 对话后自动提炼更新 (on_consolidate) ----------
+    # ---------- Callback 2: 节流提炼 + 摘要树生成 (on_consolidate) ----------
 
     def schedule_consolidate(
         self,
@@ -426,6 +444,13 @@ class Bot:
     ) -> None:
         if not ENABLE_AUTO_CONSOLIDATE or not self._llm_enabled():
             return
+        now = time.time()
+        # 批量触发走节流防抖（避免水群高频刷 LLM）；post_reply 立即执行
+        if trigger_reason == "batch":
+            last_ts = self._last_consolidate_ts.get(room_id, 0.0)
+            if CONSOLIDATE_MIN_INTERVAL_SEC > 0 and (now - last_ts) < CONSOLIDATE_MIN_INTERVAL_SEC:
+                return
+        self._last_consolidate_ts[room_id] = now
         if self._async_consolidate:
             self._consolidate_pool.submit(
                 self.on_consolidate, room_id, trigger_reason, trigger_user_id, trigger_user_name
@@ -440,7 +465,6 @@ class Bot:
         trigger_user_id: str = "",
         trigger_user_name: str = "auto",
     ) -> list[dict[str, Any]]:
-        """显式写入/更新回调：将未提炼的群聊消息交给 LLM 抽取出长期记忆与事实更正并落盘。"""
         if not self._llm_enabled():
             return []
         unconsolidated = self.memory.get_unconsolidated_messages(room_id, limit=30)
@@ -448,16 +472,16 @@ class Bot:
             return []
 
         rname = self.room_name(room_id)
-        existing_room = self.memory.get_memories("room", room_id, trigger_user_id, limit=15)
-        existing_global = self.memory.get_memories("global", room_id, trigger_user_id, limit=15)
+        existing_room = self.memory.get_memories("room", room_id, trigger_user_id, limit=20)
+        existing_global = self.memory.get_memories("global", room_id, trigger_user_id, limit=20)
         existing_user = (
-            self.memory.get_memories("user", room_id, trigger_user_id, limit=15) if trigger_user_id else []
+            self.memory.get_memories("user", room_id, trigger_user_id, limit=20) if trigger_user_id else []
         )
 
         def _fmt_mem(items: list[dict[str, Any]]) -> str:
             if not items:
                 return "（无）"
-            return "\n".join(f"- {m['key']} = {m['value']}" for m in items)
+            return "\n".join(f"- [{m['kind']}] {m['key']} = {m['value']}" for m in items)
 
         conv_lines = []
         for m in unconsolidated:
@@ -466,11 +490,11 @@ class Bot:
             conv_lines.append(f"[{ts_str}] {m['actor_name']}{tag}: {m['body']}")
 
         user_prompt = (
-            f"当前房间: {rname} (room_id={room_id}) | 触发原因: {trigger_reason}\n\n"
-            f"【已有全局基本事实】\n{_fmt_mem(existing_global)}\n\n"
-            f"【已有本房间长期记忆】\n{_fmt_mem(existing_room)}\n\n"
-            f"【已有发言人({trigger_user_name})记忆】\n{_fmt_mem(existing_user)}\n\n"
-            f"【待提炼的新对话】\n" + "\n".join(conv_lines)
+            f"当前房间: {rname} (room_id={room_id}) | 触发原因: {trigger_reason} | 单域上限: {self.memory.scope_cap}\n\n"
+            f"【已有全局基本事实 ({len(existing_global)}/{self.memory.scope_cap})】\n{_fmt_mem(existing_global)}\n\n"
+            f"【已有本房间记忆 ({len(existing_room)}/{self.memory.scope_cap})】\n{_fmt_mem(existing_room)}\n\n"
+            f"【已有发言人({trigger_user_name})记忆 ({len(existing_user)}/{self.memory.scope_cap})】\n{_fmt_mem(existing_user)}\n\n"
+            f"【待提炼的新对话 ({len(unconsolidated)} 条)】\n" + "\n".join(conv_lines)
         )
 
         payload: dict[str, Any] = {
@@ -480,7 +504,7 @@ class Bot:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.1,
-            "max_tokens": 500,
+            "max_tokens": 600,
         }
 
         try:
@@ -489,6 +513,14 @@ class Bot:
             data = r.json()
             raw_content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
             parsed = _extract_json_object(raw_content)
+
+            # 1) 写入确定性摘要节点（openseek-lcm 风格回溯地图）
+            summary_text = str(parsed.get("summary") or "").strip()
+            sid = None
+            if summary_text:
+                sid = self.memory.add_room_summary(room_id, summary_text, unconsolidated)
+
+            # 2) 应用结构化记忆增改删
             ops = parsed.get("operations") if isinstance(parsed.get("operations"), list) else []
             applied = self.memory.apply_memory_operations(
                 ops,
@@ -497,23 +529,21 @@ class Bot:
                 default_updated_by=trigger_user_name or "auto",
             )
             self.memory.mark_messages_consolidated([m["event_id"] for m in unconsolidated])
-            changed = [x for x in applied if x.get("status") in ("created", "updated", "deleted")]
-            if changed:
+            changed = [x for x in applied if x.get("status") in ("created", "updated", "deleted", "capacity_exceeded")]
+            if changed or sid:
                 logger.info(
-                    "on_consolidate [%s/%s] 写入 %s 条记忆: %s",
+                    "on_consolidate [%s/%s] summary=S#%s 写入=%s",
                     rname,
                     trigger_reason,
-                    len(changed),
-                    [(c["scope"], c["key"], c["status"]) for c in changed],
+                    sid or "-",
+                    [(c.get("scope"), c.get("key"), c.get("status")) for c in changed],
                 )
-            else:
-                logger.debug("on_consolidate [%s/%s] 扫描 %s 条消息，无新增/变更记忆", rname, trigger_reason, len(unconsolidated))
             return applied
         except Exception as e:
             logger.warning("on_consolidate [%s/%s] 失败: %s", rname, trigger_reason, e)
             return []
 
-    # ---------- LLM 调用与按需深度工具 ----------
+    # ---------- Prompt 拼装（稳定前缀保缓存 + 动态召回放后面） ----------
 
     def _llm_enabled(self) -> bool:
         return bool(AI_BASE_URL and AI_API_KEY and AI_MODEL)
@@ -524,13 +554,39 @@ class Bot:
             url = url.rstrip("/") + "/chat/completions"
         return url
 
-    def _format_recalled_block(self, recalled: dict[str, list[dict[str, Any]]]) -> str:
-        sections: list[str] = []
+    def _build_system_prompt(
+        self,
+        room_id: str,
+        user_id: str,
+        user_name: str,
+        recalled: dict[str, Any],
+        with_tools: bool,
+    ) -> str:
+        # ---- 稳定前缀区（利于 Prompt Cache 命中） ----
+        parts = [AI_SYSTEM_PROMPT]
+
+        pinned = recalled.get("pinned_rules") or []
+        if pinned:
+            rule_lines = [f"- [{m['scope']}] {m['key']}: {m['value']}" for m in pinned]
+            parts.append("[常驻硬性规则]\n" + "\n".join(rule_lines))
+
+        if with_tools:
+            parts.append(
+                "[按需深度记忆工具]\n"
+                "下方已自动召回核心长期记忆与历史对话摘要地图。仅当需要查更早细节、其它房间/未列出群友、"
+                "事实变更历史，或当场立即修改事实时，按需调用 memory_search / memory_expand / memory_get / memory_upsert / memory_delete / memory_history。"
+            )
+
+        # ---- 动态每轮区（放在前缀之后） ----
+        rname = self.room_name(room_id)
+        now_str = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+        parts.append(f"[当前环境] 时间: {now_str} | 房间: {rname} (id={room_id}) | 发言人: {user_name} (id={user_id})")
+
         mapping = [
-            ("global_facts", "全局基本事实"),
+            ("global_facts", "相关全局基本事实"),
             ("room_memories", "本房间长期记忆"),
-            ("speaker_memories", "当前发言人长期记忆"),
-            ("mentioned_user_memories", "对话中涉及的其他群友记忆"),
+            ("speaker_memories", "当前发言人记忆"),
+            ("mentioned_user_memories", "提及/活跃群友记忆"),
         ]
         for field, title in mapping:
             items = recalled.get(field) or []
@@ -539,43 +595,28 @@ class Bot:
             lines = []
             for m in items:
                 prefix = f"[{m['owner']}] " if field == "mentioned_user_memories" else ""
-                lines.append(f"- {prefix}{m['key']}: {m['value']} (更新于 {m['updated_at_iso']})")
-            sections.append(f"[{title}]\n" + "\n".join(lines))
-        return "\n\n".join(sections)
+                kind_tag = f"({m['kind']})" if m.get("kind") and m["kind"] != "fact" else ""
+                src_tag = "[推测]" if m.get("source_type") == "inferred" else ""
+                lines.append(f"- {prefix}{kind_tag}{src_tag}{m['key']}: {m['value']} ({m['updated_at_iso']})")
+            parts.append(f"[{title}]\n" + "\n".join(lines))
 
-    def _build_system_prompt(
-        self,
-        room_id: str,
-        user_id: str,
-        user_name: str,
-        recalled: dict[str, list[dict[str, Any]]],
-        with_tools: bool,
-    ) -> str:
-        rname = self.room_name(room_id)
-        now_str = time.strftime("%Y-%m-%d %H:%M", time.localtime())
-        l0 = self.memory.build_l0_index(room_id, user_id)
-
-        parts = [
-            AI_SYSTEM_PROMPT,
-            "",
-            f"[当前环境] 时间: {now_str} | 房间: {rname} (id={room_id}) | 当前发言人: {user_name} (id={user_id})",
-        ]
-
-        recalled_block = self._format_recalled_block(recalled)
-        if recalled_block:
-            parts.append(recalled_block)
+        summary_map = recalled.get("summary_map") or []
+        if summary_map:
+            s_lines = [
+                f"- [S#{s['summary_id']} | {s['time_range']} | {s['msg_count']}条] {s['summary']}"
+                for s in summary_map
+            ]
+            parts.append("[历史对话回溯地图（需要细节时调用 memory_expand(summary_id) 钻回原文）]\n" + "\n".join(s_lines))
 
         if with_tools:
+            l0 = self.memory.build_l0_index(room_id, user_id)
             parts.append(
-                "[按需深度记忆工具]\n"
-                "上方已自动召回核心长期记忆。仅当需要查更早聊天记录、其它房间/未列出群友、事实变更历史，"
-                "或当场立即覆盖某条事实时，按需调用 memory_search / memory_get / memory_upsert / memory_delete / memory_history。\n"
-                f"- 完整键名目录: 全局={l0['global_fact_keys'] or '[]'} | "
+                f"[键名目录] 全局={l0['global_fact_keys'] or '[]'} | "
                 f"本房间={l0['room_memory_keys'] or '[]'} | "
                 f"发言人={l0['speaker_memory_keys'] or '[]'}"
             )
 
-        return "\n".join(parts)
+        return "\n\n".join(parts)
 
     def _build_recent_messages_block(self, recent: list[dict[str, Any]], current_event_id: str) -> str:
         lines = []
@@ -604,7 +645,6 @@ class Bot:
         event_id: str,
     ) -> str:
         recent = self.memory.get_recent_messages(room_id, limit=RECENT_CONTEXT_LIMIT)
-        # 1) 显式执行回复前召回回调
         recalled = self.on_recall(room_id, user_id, text, recent)
 
         recent_block = self._build_recent_messages_block(recent, event_id)
@@ -712,7 +752,6 @@ class Bot:
     # ---------- 处理一条消息 ----------
 
     def handle_event(self, room_id: str, event: dict, users: dict) -> None:
-        # 1) 无论是否 @ai，先持久化入库
         actor, user_name, body = self._record_event_into_memory(room_id, event, users, consolidated=False)
         if not body:
             return
@@ -721,7 +760,6 @@ class Bot:
         if SKIP_SELF and actor == self.self_id:
             return
 
-        # 2) 非 @ai 普通群聊：攒满 CONSOLIDATE_EVERY_N 条后触发后台提炼回调
         if not MENTION_RE or not MENTION_RE.search(body):
             if CONSOLIDATE_EVERY_N > 0 and self.memory.count_unconsolidated_messages(room_id) >= CONSOLIDATE_EVERY_N:
                 self.schedule_consolidate(room_id, trigger_reason="batch", trigger_user_id=actor, trigger_user_name=user_name)
@@ -752,7 +790,6 @@ class Bot:
                 consolidated=False,
             )
             logger.info("回复 [%s] @%s: %s", self.room_name(room_id), user_name, reply[:80])
-            # 3) @ai 对话完成后，立即触发异步提炼更新回调
             self.schedule_consolidate(room_id, trigger_reason="post_reply", trigger_user_id=actor, trigger_user_name=user_name)
         except Exception as e:
             logger.warning("发送失败 [%s]: %s", self.room_name(room_id), e)
@@ -789,15 +826,27 @@ class Bot:
         if not MENTION_RE:
             raise SystemExit("MENTION_NAMES 为空，没有可响应的提及名")
         logger.info(
-            "提及名: %s；房间范围: %s；记忆库: %s (tools=%s, auto_consolidate=%s, every_n=%s)",
+            "提及名: %s；房间范围: %s；记忆库: %s (cap=%s, tools=%s, auto_consolidate=%s, every_n=%s, interval=%ss)",
             ", ".join(MENTION_NAMES),
             "全部" if not ROOM_FILTER else f"{len(ROOM_FILTER)} 个指定房间",
             MEMORY_DB_PATH,
+            MEMORY_SCOPE_CAP,
             "开启" if self._tools_supported else "降级",
             "开启" if ENABLE_AUTO_CONSOLIDATE else "关闭",
             CONSOLIDATE_EVERY_N,
+            int(CONSOLIDATE_MIN_INTERVAL_SEC),
         )
-        logger.info("回复方式: %s；LLM: %s", REPLY_MODE, "开启" if self._llm_enabled() else "关闭(模板)")
+        embed_status = (
+            f"开启({self.memory.embedder.model})"
+            if (self.memory.embedder and not self.memory.embedder.disabled)
+            else "未配置(词法检索)"
+        )
+        logger.info(
+            "回复方式: %s；LLM: %s；向量检索: %s",
+            REPLY_MODE,
+            "开启" if self._llm_enabled() else "关闭(模板)",
+            embed_status,
+        )
         self.refresh_rooms()
         if not self.rooms:
             raise SystemExit("账号不在任何房间里")
