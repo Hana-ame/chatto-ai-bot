@@ -108,12 +108,11 @@ LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "65536"))
 CONSOLIDATE_MAX_TOKENS = int(os.environ.get("CONSOLIDATE_MAX_TOKENS", str(LLM_MAX_TOKENS)))
 
 # ── 意图闸门（INTENT_GATE）：非 @ai 消息用 LLM 预判「是否在找 ai」，确定性判定非随机 ──
+# 防抖只用一个时间判断：同一房间 INTENT_COOLDOWN_SEC 内只触发一次判定。
 INTENT_GATE = os.environ.get("INTENT_GATE", "0") == "1"
 INTENT_CONF_THRESHOLD = float(os.environ.get("INTENT_CONF_THRESHOLD", "0.75"))
 INTENT_MODEL = os.environ.get("INTENT_MODEL", "")          # 留空复用 AI_MODEL
-INTENT_DAILY_CAP = int(os.environ.get("INTENT_DAILY_CAP", "50"))  # 全房间每天回复上限，0=不限
-INTENT_MIN_LEN = int(os.environ.get("INTENT_MIN_LEN", "4"))       # 短于此长度跳过判定
-INTENT_SWEEP_COOLDOWN = float(os.environ.get("INTENT_SWEEP_COOLDOWN", "30"))  # 同房间判定冷却秒
+INTENT_COOLDOWN_SEC = float(os.environ.get("INTENT_COOLDOWN_SEC", "60"))  # 同房间判定冷却（默认 1 分钟）
 
 SEEN_CAP = 1500
 UA = (
@@ -354,10 +353,8 @@ class Bot:
         self._async_consolidate = async_consolidate
         self._last_consolidate_ts: dict[str, float] = {}
         self._consolidate_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mem-consolidate")
-        # 意图闸门运行时状态（INTENT_GATE）
-        self._intent_last_ts: dict[str, float] = {}   # room_id -> 上次判定时间（冷却防抖）
-        self._intent_day = ""                          # 当前计数日（UTC 日期）
-        self._intent_replies_today = 0                 # 当日意图触发回复数（全房间）
+        # 意图闸门运行时状态（INTENT_GATE）：仅一个时间判断防抖
+        self._intent_last_ts: dict[str, float] = {}   # room_id -> 上次判定时间
 
     # ---------- 房间 ----------
 
@@ -785,25 +782,6 @@ class Bot:
 
     # ---------- 意图闸门（非 @ai 消息的确定性 LLM 预判） ----------
 
-    def _intent_reply_count_today(self) -> int:
-        """按 UTC 日滚动重置全房间意图回复计数。"""
-        today = time.strftime("%Y-%m-%d", time.gmtime())
-        if self._intent_day != today:
-            self._intent_day = today
-            self._intent_replies_today = 0
-        return self._intent_replies_today
-
-    def _looks_askable(self, body: str) -> bool:
-        """零成本闸门：媒体/超短句不值得花一次 LLM 判定。"""
-        b = body.strip()
-        if len(b) < INTENT_MIN_LEN:
-            return False
-        if re.search(r"https?://", b) and len(b) <= 120:
-            # 基本是纯链接分享，不像在招呼 ai
-            if not re.search(r"[\u4e00-\u9fff]{3,}|[?？]", b):
-                return False
-        return True
-
     def judge_intent(self, room_id: str, user_name: str, body: str) -> dict[str, Any]:
         """确定性判定一条非 @ai 消息是否在找 ai。返回 {is_seeking_ai, confidence, reason}。"""
         empty = {"is_seeking_ai": False, "confidence": 0.0, "reason": "error"}
@@ -826,10 +804,6 @@ class Bot:
         }
         try:
             r = self._post_chat_completions(payload)
-            if r.status_code == 429:
-                logger.warning("意图判定限流(429)，本房间进入冷却")
-                self._intent_last_ts[room_id] = time.time() + INTENT_SWEEP_COOLDOWN
-                return empty
             r.raise_for_status()
             parsed = _extract_json_object(
                 ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
@@ -895,20 +869,14 @@ class Bot:
             logger.warning("发送失败 [%s]: %s", self.room_name(room_id), e)
 
     def _intent_gate_check(self, room_id: str, event: dict, actor: str, user_name: str, body: str) -> None:
-        """对非 @ai 消息做确定性意图判定，命中则回复并计入当日上限。"""
+        """对非 @ai 消息做确定性意图判定，命中则回复。仅用一个时间冷却防抖（默认 1 分钟一次）。"""
         now = time.time()
         last = self._intent_last_ts.get(room_id, 0.0)
-        if INTENT_SWEEP_COOLDOWN > 0 and now - last < INTENT_SWEEP_COOLDOWN:
-            return
-        if not self._looks_askable(body):
-            return
-        if INTENT_DAILY_CAP > 0 and self._intent_reply_count_today() >= INTENT_DAILY_CAP:
+        if INTENT_COOLDOWN_SEC > 0 and now - last < INTENT_COOLDOWN_SEC:
             return
         self._intent_last_ts[room_id] = now
         verdict = self.judge_intent(room_id, user_name, body)
         if verdict["is_seeking_ai"] and verdict["confidence"] >= INTENT_CONF_THRESHOLD:
-            if INTENT_DAILY_CAP > 0:
-                self._intent_replies_today += 1
             logger.info(
                 "意图闸门命中 [%s] @%s conf=%.2f %s",
                 self.room_name(room_id), user_name, verdict["confidence"], verdict["reason"][:40],
@@ -968,7 +936,7 @@ class Bot:
             "开启" if self._llm_enabled() else "关闭(模板)",
             embed_status,
             (
-                f"开启(thr={INTENT_CONF_THRESHOLD}, cap={INTENT_DAILY_CAP}/日, model={INTENT_MODEL or AI_MODEL})"
+                f"开启(thr={INTENT_CONF_THRESHOLD}, 冷却={INTENT_COOLDOWN_SEC}s, model={INTENT_MODEL or AI_MODEL})"
                 if INTENT_GATE
                 else "关闭(仅@ai触发)"
             ),
