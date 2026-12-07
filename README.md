@@ -21,7 +21,10 @@ JSON over HTTP，不碰 chatto-bot 那套已失配的 protobuf/websocket 实时�
 - 自己发的消息不触发（`SKIP_SELF=1`）；
 - 默认用模板回话（`REPLY_TEMPLATE` / `REPLY_FIXED`）；配了 OpenAI 兼容端点
   （`AI_BASE_URL`/`AI_API_KEY`/`AI_MODEL`）则走 LLM；
-- `RefreshPresence` 每 30s 一次保持在线；token 到期前自动重登；401 兜底重登。
+- `RefreshPresence` 每 30s 一次保持在线；token 到期前自动重登；401 兜底重登；
+- **意图闸门（可选，`INTENT_GATE=1` 开启）**：非 `@ai` 的自然语言消息用 LLM 做一次确定性判定
+  （`temperature=0`），判断说话人是否在找 ai；命中且置信度 ≥ `INTENT_CONF_THRESHOLD` 才回复。
+  前置零成本闸门（长度/纯链接过滤）+ 同房间冷却 + 每日上限 `INTENT_DAILY_CAP` 防失控，默认关。
 
 ## 用法
 

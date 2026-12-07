@@ -102,6 +102,19 @@ ENABLE_AUTO_CONSOLIDATE = os.environ.get("ENABLE_AUTO_CONSOLIDATE", "1") == "1"
 CONSOLIDATE_EVERY_N = int(os.environ.get("CONSOLIDATE_EVERY_N", "12"))
 CONSOLIDATE_MIN_INTERVAL_SEC = float(os.environ.get("CONSOLIDATE_MIN_INTERVAL_SEC", "60"))
 
+# 上下文/输出预算：不再用小 max_tokens 挤占 thinking（避免正文被截断）。
+# 默认对齐上游平台配额 256k in / 64k out，可通过 env 覆盖。
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "65536"))
+CONSOLIDATE_MAX_TOKENS = int(os.environ.get("CONSOLIDATE_MAX_TOKENS", str(LLM_MAX_TOKENS)))
+
+# ── 意图闸门（INTENT_GATE）：非 @ai 消息用 LLM 预判「是否在找 ai」，确定性判定非随机 ──
+INTENT_GATE = os.environ.get("INTENT_GATE", "0") == "1"
+INTENT_CONF_THRESHOLD = float(os.environ.get("INTENT_CONF_THRESHOLD", "0.75"))
+INTENT_MODEL = os.environ.get("INTENT_MODEL", "")          # 留空复用 AI_MODEL
+INTENT_DAILY_CAP = int(os.environ.get("INTENT_DAILY_CAP", "50"))  # 全房间每天回复上限，0=不限
+INTENT_MIN_LEN = int(os.environ.get("INTENT_MIN_LEN", "4"))       # 短于此长度跳过判定
+INTENT_SWEEP_COOLDOWN = float(os.environ.get("INTENT_SWEEP_COOLDOWN", "30"))  # 同房间判定冷却秒
+
 SEEN_CAP = 1500
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -141,6 +154,23 @@ logging.basicConfig(
     stream=sys.stdout,
 )
 logger = logging.getLogger("chatto_ai_bot")
+
+# 意图闸门判定提示词：非 @ai 的自然语言消息，判定说话人是否在找 ai / 招呼 bot。
+# 输出严格 JSON；temperature=0 确定性判定，非随机。
+INTENT_SYSTEM_PROMPT = """你是群聊机器人 ai 的意图闸门。给定的这条消息**没有 @ 你**。请判定说话人是否在**招呼/询问你这个群聊 AI**（想让你帮忙、提问、找你对话），还是只是在跟别的群友闲聊。
+
+判定为「在找 ai」的信号（满足任意即可，且语境明确指向你）：
+- 直接向某个 AI/助手/机器人求助或提问（如「有人吗」「能帮我看看吗」「这怎么弄」「帮我查一下」），且此处没有别的明显受话人
+- 接着你（ai）上一条刚说的话继续追问
+- 用「你」「这个能…吗」等方式把 ai 当作对话对象
+
+判定为「不是在找 ai」（默认倾向，宁可放过）：
+- 明显在和别的群友对话、闲聊、玩梗、讨论与 ai 无关的话题
+- 纯表情、纯媒体/链接、无实义的短句
+- 泛泛感慨，没有寻求回应
+
+严格只输出合法 JSON，不要多余文字：
+{"is_seeking_ai": true|false, "confidence": 0.0-1.0, "reason": "一句话理由"}"""
 
 
 def _parse_event_ts(event: dict[str, Any]) -> float:
@@ -324,6 +354,10 @@ class Bot:
         self._async_consolidate = async_consolidate
         self._last_consolidate_ts: dict[str, float] = {}
         self._consolidate_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mem-consolidate")
+        # 意图闸门运行时状态（INTENT_GATE）
+        self._intent_last_ts: dict[str, float] = {}   # room_id -> 上次判定时间（冷却防抖）
+        self._intent_day = ""                          # 当前计数日（UTC 日期）
+        self._intent_replies_today = 0                 # 当日意图触发回复数（全房间）
 
     # ---------- 房间 ----------
 
@@ -504,7 +538,7 @@ class Bot:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.1,
-            "max_tokens": 600,
+            "max_tokens": CONSOLIDATE_MAX_TOKENS,
         }
 
         try:
@@ -749,6 +783,66 @@ class Bot:
         self.out_times.append(now)
         return True
 
+    # ---------- 意图闸门（非 @ai 消息的确定性 LLM 预判） ----------
+
+    def _intent_reply_count_today(self) -> int:
+        """按 UTC 日滚动重置全房间意图回复计数。"""
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        if self._intent_day != today:
+            self._intent_day = today
+            self._intent_replies_today = 0
+        return self._intent_replies_today
+
+    def _looks_askable(self, body: str) -> bool:
+        """零成本闸门：媒体/超短句不值得花一次 LLM 判定。"""
+        b = body.strip()
+        if len(b) < INTENT_MIN_LEN:
+            return False
+        if re.search(r"https?://", b) and len(b) <= 120:
+            # 基本是纯链接分享，不像在招呼 ai
+            if not re.search(r"[\u4e00-\u9fff]{3,}|[?？]", b):
+                return False
+        return True
+
+    def judge_intent(self, room_id: str, user_name: str, body: str) -> dict[str, Any]:
+        """确定性判定一条非 @ai 消息是否在找 ai。返回 {is_seeking_ai, confidence, reason}。"""
+        empty = {"is_seeking_ai": False, "confidence": 0.0, "reason": "error"}
+        if not self._llm_enabled():
+            return empty
+        model = INTENT_MODEL or AI_MODEL
+        recent = self.memory.get_recent_messages(room_id, limit=RECENT_CONTEXT_LIMIT)
+        recent_block = self._build_recent_messages_block(recent, "")
+        user_content = f"【说话人】{user_name}\n【消息】{body}"
+        if recent_block:
+            user_content = f"【本房间近期对话】\n{recent_block}\n\n{user_content}"
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": INTENT_SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0,
+            "max_tokens": CONSOLIDATE_MAX_TOKENS,
+        }
+        try:
+            r = self._post_chat_completions(payload)
+            if r.status_code == 429:
+                logger.warning("意图判定限流(429)，本房间进入冷却")
+                self._intent_last_ts[room_id] = time.time() + INTENT_SWEEP_COOLDOWN
+                return empty
+            r.raise_for_status()
+            parsed = _extract_json_object(
+                ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            )
+            return {
+                "is_seeking_ai": bool(parsed.get("is_seeking_ai")),
+                "confidence": float(parsed.get("confidence") or 0.0),
+                "reason": str(parsed.get("reason") or ""),
+            }
+        except Exception as e:
+            logger.warning("意图判定失败 [%s]: %s", self.room_name(room_id), e)
+            return empty
+
     # ---------- 处理一条消息 ----------
 
     def handle_event(self, room_id: str, event: dict, users: dict) -> None:
@@ -761,11 +855,17 @@ class Bot:
             return
 
         if not MENTION_RE or not MENTION_RE.search(body):
+            # 非显式 @ai：先攒记忆，再走意图闸门（LLM 确定性判定是否在找 ai）
             if CONSOLIDATE_EVERY_N > 0 and self.memory.count_unconsolidated_messages(room_id) >= CONSOLIDATE_EVERY_N:
                 self.schedule_consolidate(room_id, trigger_reason="batch", trigger_user_id=actor, trigger_user_name=user_name)
+            if INTENT_GATE:
+                self._intent_gate_check(room_id, event, actor, user_name, body)
             return
 
-        text = MENTION_RE.sub("", body, count=1).strip()
+        self._send_reply(room_id, event, actor, user_name, MENTION_RE.sub("", body, count=1).strip())
+
+    def _send_reply(self, room_id: str, event: dict, actor: str, user_name: str, text: str) -> None:
+        """生成并发出一条回复（@ai 显式触发与意图闸门共用）。"""
         eid = event.get("id", "")
         reply = self.compose(room_id, actor, user_name, text, eid)[:MAX_REPLY_CHARS]
         if not reply:
@@ -793,6 +893,27 @@ class Bot:
             self.schedule_consolidate(room_id, trigger_reason="post_reply", trigger_user_id=actor, trigger_user_name=user_name)
         except Exception as e:
             logger.warning("发送失败 [%s]: %s", self.room_name(room_id), e)
+
+    def _intent_gate_check(self, room_id: str, event: dict, actor: str, user_name: str, body: str) -> None:
+        """对非 @ai 消息做确定性意图判定，命中则回复并计入当日上限。"""
+        now = time.time()
+        last = self._intent_last_ts.get(room_id, 0.0)
+        if INTENT_SWEEP_COOLDOWN > 0 and now - last < INTENT_SWEEP_COOLDOWN:
+            return
+        if not self._looks_askable(body):
+            return
+        if INTENT_DAILY_CAP > 0 and self._intent_reply_count_today() >= INTENT_DAILY_CAP:
+            return
+        self._intent_last_ts[room_id] = now
+        verdict = self.judge_intent(room_id, user_name, body)
+        if verdict["is_seeking_ai"] and verdict["confidence"] >= INTENT_CONF_THRESHOLD:
+            if INTENT_DAILY_CAP > 0:
+                self._intent_replies_today += 1
+            logger.info(
+                "意图闸门命中 [%s] @%s conf=%.2f %s",
+                self.room_name(room_id), user_name, verdict["confidence"], verdict["reason"][:40],
+            )
+            self._send_reply(room_id, event, actor, user_name, body)
 
     # ---------- 主循环 ----------
 
@@ -842,10 +963,15 @@ class Bot:
             else "未配置(词法检索)"
         )
         logger.info(
-            "回复方式: %s；LLM: %s；向量检索: %s",
+            "回复方式: %s；LLM: %s；向量检索: %s；意图闸门: %s",
             REPLY_MODE,
             "开启" if self._llm_enabled() else "关闭(模板)",
             embed_status,
+            (
+                f"开启(thr={INTENT_CONF_THRESHOLD}, cap={INTENT_DAILY_CAP}/日, model={INTENT_MODEL or AI_MODEL})"
+                if INTENT_GATE
+                else "关闭(仅@ai触发)"
+            ),
         )
         self.refresh_rooms()
         if not self.rooms:
