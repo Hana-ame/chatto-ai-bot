@@ -1,0 +1,17 @@
+[Unit]
+Description=Chatto AI bot (@ai replier, all rooms)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/chatto-ai-bot
+ExecStart=/usr/bin/python3 /root/chatto-ai-bot/chatto_ai_bot.py
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/root/chatto-ai-bot/bot.log
+StandardError=append:/root/chatto-ai-bot/bot.log
+
+[Install]
+WantedBy=multi-user.target
