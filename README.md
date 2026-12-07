@@ -58,6 +58,50 @@ install -m 600 /dev/null /root/chatto-ai-bot/.env
 # 编辑填入 CHATTO_EMAIL / CHATTO_PASSWORD 等
 ```
 
+## 当前部署状态（2026-12-07 核对）
+
+代码版本：本地 `/mnt/d/Workplace/chatto-ai-bot/chatto_ai_bot.py` 与 cloudcone
+`/root/chatto-ai-bot/chatto_ai_bot.py` sha256 完全一致
+（`ff50446e02ad751c232b95046d4438f1030566b4fd32cc0a2bf561d1bd84e8ba`），
+无漂移。仓库初始化于 2026-12-07，此前为散装目录无版本控制。
+
+cloudcone systemd 服务全景（`systemctl list-unit-files | grep -E 'chatto|bot'`）：
+
+| 服务 | 状态 | 说明 |
+|---|---|---|
+| `chatto.service` | active / running | Chatto 服务端本体，监听 `127.0.0.1:4000` |
+| `chatto-ai-bot.service` | active / running | **本 bot**，@ai 回复器（全房间） |
+| `dafeiyu-bot.service` | active / running | 大肥鱼人格 bot（仅 dafeiyu 房间），独立进程 |
+| `ehentai-gallery-bot.service` | inactive / disabled | 2026-10-20 起单 bot 策略下停用 |
+| `ehentai-torrent-bot.service` | inactive / disabled | 同上 |
+
+本服务当前运行实例（2026-12-07 04:37 UTC+8 实测）：
+
+- PID 1548，启动于 2026-12-06 16:27:12 EST，已运行 12h+，RSS 12.4 MB，NRestarts=2
+- 日志 `/root/chatto-ai-bot/bot.log`（4807 INFO / 65 WARNING，末条 WARNING 2026-11-17）
+- 监视 31 个房间，每 ~14 分钟重登一次（token TTL 900s），节奏稳定无报错
+- systemd unit 走 `StandardOutput/StandardError=append:/root/chatto-ai-bot/bot.log`，
+  **不在 journald 里**，看日志用 `tail -f /root/chatto-ai-bot/bot.log`（不是 `journalctl -u`）
+- `Restart=always / RestartSec=10`，崩溃自动拉起
+- 每天 16:25 EST 收到 SIGTERM 重启一次（cron/timer 触发，非崩溃），连续四天（12-03/04/05/06）
+  均在 `16:25:01` 准点
+
+**`.env.example` 里部分键当前代码不读**（README 写在前、代码实现在后，实现只读了下面这些）：
+`CHATTO_INSTANCE` / `CHATTO_EMAIL` / `CHATTO_PASSWORD` / `CHATTO_TOKEN` / `MENTION_NAMES` /
+`ROOM_IDS` / `REPLY_MODE` / `REPLY_TEMPLATE` / `REPLY_FIXED` / `SKIP_SELF` /
+`SWEEP_INTERVAL` / `ROOM_LIST_INTERVAL` / `PRESENCE_INTERVAL` / `MAX_OUT_PER_MIN` /
+`MAX_REPLY_CHARS` / `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` / `AI_SYSTEM_PROMPT`。
+
+下面这些键 `.env.example` 里有注释示例，但 `chatto_ai_bot.py`（2026-11-14 版）**没有任何读取**，
+配了也不生效，纯占位：
+
+- `NO_RESPONSE_ROOMS`（房间黑名单）
+- `DAFEIYU_ROOMS` / `DAFEIYU_SYSTEM_PROMPT`（大肥鱼人格按房间路由）
+- `LLM_MAX_TOKENS`
+
+大肥鱼人格的实际实现在**另一个独立服务** `dafeiyu-bot.service`（仓库
+`Hana-ame/dsh-dafeiyu-tools`），不是本 bot 里的代码路径。
+
 ## 已知边界
 
 - 轮询没有全局事件流，回复延迟 ≈ `SWEEP_INTERVAL` + 一轮房间数 × 单次请求耗时；
