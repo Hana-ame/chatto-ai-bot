@@ -109,3 +109,11 @@ cloudcone systemd 服务全景（`systemctl list-unit-files | grep -E 'chatto|bo
 - 同一账号的另一个进程（ehentai bot）也在线时互不影响，但同一账号的 presence
   会互相覆盖，属于正常现象；
 - `@ai` 是纯文本匹配，不解析 chatto 的富文本提及结构。
+
+## 联合按需长期记忆（无外部依赖）
+
+升级版仅依赖 Python 标准库 `sqlite3`（WAL 模式，本地单文件 `memory.db`），不依赖任何外部数据库或第三方记忆服务：
+
+- **房间近期上下文**：轮询到的每条房间消息都会持久化入库（抗每日 `16:25` 定时重启），`@ai` 时自动带入本房间近期对话（`RECENT_CONTEXT_LIMIT=15`）。
+- **三层联合记忆**：同一库内统一管理 `room`（房间记忆）、`user`（个人记忆，按 ID/昵称/别名解析）、`global`（跨房间共享基本事实），所有更新与删除均自动记入 `memory_history` 变更历史。
+- **LLM 按需调用**：提示词默认只附带轻量的 L0 键名目录，由 LLM 通过 `memory_search` / `memory_get` / `memory_upsert` / `memory_delete` / `memory_history` 工具在需要时自行检索或在聊天中实时覆盖更新；若端点不支持 `tools`，自动降级为中文分词检索注入。

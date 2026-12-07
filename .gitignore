@@ -4,3 +4,6 @@ __pycache__/
 .env.bak-*
 *.log
 *.bak-*
+memory.db
+memory.db-wal
+memory.db-shm
