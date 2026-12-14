@@ -194,5 +194,61 @@ class TestUnifiedMemoryContracts(unittest.TestCase):
         self.assertFalse(bot._tools_supported)
 
 
+    def test_persistent_idempotency_and_sanitize_and_intent_budget(self) -> None:
+        fake_client = MagicMock()
+        fake_client.user = {"id": "bot_id", "login": "ai"}
+        fake_client.send.return_value = {"event": {"id": "sent_idem_1"}}
+
+        bot_mod.AI_BASE_URL = "http://mock-llm/v1"
+        bot_mod.AI_API_KEY = "sk-test"
+        bot_mod.AI_MODEL = "mock-model"
+
+        # 1) Sanitize tics while preserving balanced parentheses
+        self.assertEqual(bot_mod._sanitize_reply("彳亍，记下了（"), "行，记下了")
+        self.assertEqual(bot_mod._sanitize_reply("测试（正常括号）"), "测试（正常括号）")
+
+        # 2) Persistent replied_events prevents double-send across restarts / fresh SeenSet
+        bot1 = bot_mod.Bot(client=fake_client, memory=self.store, async_consolidate=False, async_reply=False)
+        bot1.rooms["r1"] = {"id": "r1", "name": "核心群"}
+        bot1.compose = lambda *_a, **_kw: "彳亍，收到（"
+        ev = {"id": "ev_dup_1", "createdAt": time.time(), "messagePosted": {"message": {"actorId": "u1", "body": "@ai 查一下"}}}
+        users = {"u1": {"id": "u1", "login": "hana", "displayName": "花花"}}
+
+        bot1.handle_event("r1", ev, users)
+        self.assertEqual(fake_client.send.call_count, 1)
+        self.assertEqual(fake_client.send.call_args[0][1], "行，收到")
+
+        # Brand new Bot instance (empty in-memory SeenSet) sees same event_id -> must NOT send again
+        bot2 = bot_mod.Bot(client=fake_client, memory=self.store, async_consolidate=False, async_reply=False)
+        bot2.rooms["r1"] = {"id": "r1", "name": "核心群"}
+        bot2.compose = lambda *_a, **_kw: "不应发送"
+        bot2.handle_event("r1", ev, users)
+        self.assertEqual(fake_client.send.call_count, 1)
+
+        # 3) judge_intent uses INTENT_MAX_TOKENS (default 256), not 65536
+        captured: list[dict] = []
+        def fake_intent_post(payload):
+            captured.append(payload)
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.json.return_value = {"choices": [{"message": {"content": '{"is_seeking_ai": false, "confidence": 0.1, "reason": "chat"}'}}]}
+            return resp
+
+        bot1._post_chat_completions = fake_intent_post
+        bot1.judge_intent("r1", "花花", "随便聊聊")
+        self.assertEqual(captured[0]["max_tokens"], bot_mod.INTENT_MAX_TOKENS)
+        self.assertLessEqual(captured[0]["max_tokens"], 512)
+
+        # 4) Single-instance flock rejects a second concurrent holder
+        lock_path = os.path.join(self._tmp.name, "bot.lock")
+        bot1._acquire_instance_lock(lock_path)
+        try:
+            with self.assertRaises(SystemExit):
+                bot2._acquire_instance_lock(lock_path)
+        finally:
+            bot1._release_instance_lock()
+
+
 if __name__ == "__main__":
     unittest.main()

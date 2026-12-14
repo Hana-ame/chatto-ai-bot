@@ -247,6 +247,14 @@ class MemoryStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_memory_history_lookup
                     ON memory_history(scope, scope_id, mem_key, changed_at DESC);
+
+                CREATE TABLE IF NOT EXISTS replied_events (
+                    event_id TEXT PRIMARY KEY,
+                    room_id TEXT DEFAULT '',
+                    replied_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_replied_events_time
+                    ON replied_events(replied_at DESC);
                 """
             )
             # Safe migrations for pre-existing memory.db
@@ -439,6 +447,31 @@ class MemoryStore:
                 f"UPDATE room_messages SET consolidated = 1 WHERE event_id IN ({placeholders})",
                 event_ids,
             )
+            self.conn.commit()
+
+    def claim_reply_event(self, event_id: str, room_id: str = "") -> bool:
+        """Atomically claim an event_id before replying. Returns True only for the first claimer."""
+        eid = (event_id or "").strip()
+        if not eid:
+            return True
+        with self._lock:
+            cur = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO replied_events (event_id, room_id, replied_at)
+                VALUES (?, ?, ?)
+                """,
+                (eid, room_id or "", time.time()),
+            )
+            self.conn.commit()
+            return cur.rowcount == 1
+
+    def release_reply_event(self, event_id: str) -> None:
+        """Release a claimed event_id if no reply was actually sent (e.g. empty reply or rate-limited)."""
+        eid = (event_id or "").strip()
+        if not eid:
+            return
+        with self._lock:
+            self.conn.execute("DELETE FROM replied_events WHERE event_id = ?", (eid,))
             self.conn.commit()
 
     # ---------- Lossless Summary Map & Deterministic Expand ----------

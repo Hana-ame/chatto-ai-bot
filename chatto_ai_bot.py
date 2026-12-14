@@ -21,8 +21,13 @@ import json
 import logging
 import os
 import re
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 import signal
 import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -87,9 +92,16 @@ EMBEDDING_API_KEY = os.environ.get("EMBEDDING_API_KEY", AI_API_KEY)
 EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "").strip()
 AI_SYSTEM_PROMPT = os.environ.get(
     "AI_SYSTEM_PROMPT",
-    "你是群聊里的 AI 群友，回答要短，一两句话，不要客服腔、不要总结、不要列表。",
+    (
+        "你是群聊里的常驻 AI 群友，说话像熟悉的技术群成员：自然、简短、直接，日常回复 1 到 3 句话，"
+        "直奔重点，不写列表不做总结。用平实的现代汉语口语，不要客服腔，也禁用贴吧/二次元口癖"
+        "（如“彳亍”、句尾单独半括号“（”、颜文字和刻意玩梗）。查记忆和记事都干脆利落，"
+        "理解错了就直说改好了，不反复道歉。"
+    ),
 )
-LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "600"))
+LLM_TEMPERATURE = float(os.environ.get("LLM_TEMPERATURE", "0.45"))
+SANITIZE_REPLY_TICS = os.environ.get("SANITIZE_REPLY_TICS", "1") == "1"
+REPLY_WORKERS = max(1, int(os.environ.get("REPLY_WORKERS", "4")))
 
 # 大肥鱼风格本地长期记忆配置
 MEMORY_DB_PATH = os.environ.get("MEMORY_DB_PATH", os.path.join(BOT_DIR, "memory.db"))
@@ -113,6 +125,7 @@ INTENT_GATE = os.environ.get("INTENT_GATE", "0") == "1"
 INTENT_CONF_THRESHOLD = float(os.environ.get("INTENT_CONF_THRESHOLD", "0.75"))
 INTENT_MODEL = os.environ.get("INTENT_MODEL", "")          # 留空复用 AI_MODEL
 INTENT_COOLDOWN_SEC = float(os.environ.get("INTENT_COOLDOWN_SEC", "60"))  # 同房间判定冷却（默认 1 分钟）
+INTENT_MAX_TOKENS = int(os.environ.get("INTENT_MAX_TOKENS", "256"))
 
 SEEN_CAP = 1500
 UA = (
@@ -205,6 +218,20 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
             except json.JSONDecodeError:
                 return {}
     return {}
+
+
+def _sanitize_reply(text: str) -> str:
+    """轻量后处理兜底：清理高频网络口癖与句尾孤立半括号，不影响成对括号。"""
+    s = (text or "").strip()
+    if not s or not SANITIZE_REPLY_TICS:
+        return s
+    s = s.replace("彳亍", "行")
+    # 仅剥离末尾未闭合的孤立半括号（如 "...（" 或 "...("）
+    while s.endswith("（") and s.count("（") > s.count("）"):
+        s = s[:-1].rstrip()
+    while s.endswith("(") and s.count("(") > s.count(")"):
+        s = s[:-1].rstrip()
+    return s
 
 
 class Chatto:
@@ -330,6 +357,7 @@ class Bot:
         client: Chatto | None = None,
         memory: MemoryStore | None = None,
         async_consolidate: bool = True,
+        async_reply: bool = True,
     ) -> None:
         self.client = client or Chatto()
         if memory is not None:
@@ -355,6 +383,12 @@ class Bot:
         self._consolidate_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mem-consolidate")
         # 意图闸门运行时状态（INTENT_GATE）：仅一个时间判断防抖
         self._intent_last_ts: dict[str, float] = {}   # room_id -> 上次判定时间
+        self._async_reply = async_reply
+        self._reply_pool = ThreadPoolExecutor(max_workers=REPLY_WORKERS, thread_name_prefix="room-reply")
+        self._room_locks_guard = threading.Lock()
+        self._room_locks: dict[str, threading.Lock] = {}
+        self._out_lock = threading.Lock()
+        self._lock_fh: Any = None
 
     # ---------- 房间 ----------
 
@@ -698,7 +732,7 @@ class Bot:
             payload: dict[str, Any] = {
                 "model": AI_MODEL,
                 "messages": messages,
-                "temperature": 0.7,
+                "temperature": LLM_TEMPERATURE,
                 "max_tokens": LLM_MAX_TOKENS,
             }
             if use_tools and _round < MAX_TOOL_ROUNDS:
@@ -771,14 +805,15 @@ class Bot:
     # ---------- 限速 ----------
 
     def allow_out(self) -> bool:
-        now = time.time()
-        while self.out_times and now - self.out_times[0] > 60:
-            self.out_times.popleft()
-        if len(self.out_times) >= MAX_OUT_PER_MIN:
-            logger.warning("触发限速(%s/分钟)，跳过这条", MAX_OUT_PER_MIN)
-            return False
-        self.out_times.append(now)
-        return True
+        with self._out_lock:
+            now = time.time()
+            while self.out_times and now - self.out_times[0] > 60:
+                self.out_times.popleft()
+            if len(self.out_times) >= MAX_OUT_PER_MIN:
+                logger.warning("触发限速(%s/分钟)，跳过这条", MAX_OUT_PER_MIN)
+                return False
+            self.out_times.append(now)
+            return True
 
     # ---------- 意图闸门（非 @ai 消息的确定性 LLM 预判） ----------
 
@@ -800,7 +835,7 @@ class Bot:
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0,
-            "max_tokens": CONSOLIDATE_MAX_TOKENS,
+            "max_tokens": INTENT_MAX_TOKENS,
         }
         try:
             r = self._post_chat_completions(payload)
@@ -833,18 +868,47 @@ class Bot:
             if CONSOLIDATE_EVERY_N > 0 and self.memory.count_unconsolidated_messages(room_id) >= CONSOLIDATE_EVERY_N:
                 self.schedule_consolidate(room_id, trigger_reason="batch", trigger_user_id=actor, trigger_user_name=user_name)
             if INTENT_GATE:
-                self._intent_gate_check(room_id, event, actor, user_name, body)
+                self._dispatch_room_task(room_id, self._intent_gate_check, room_id, event, actor, user_name, body)
             return
 
-        self._send_reply(room_id, event, actor, user_name, MENTION_RE.sub("", body, count=1).strip())
+        clean_text = MENTION_RE.sub("", body, count=1).strip()
+        self._dispatch_room_task(room_id, self._send_reply, room_id, event, actor, user_name, clean_text)
+
+    def _get_room_lock(self, room_id: str) -> threading.Lock:
+        with self._room_locks_guard:
+            lock = self._room_locks.get(room_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._room_locks[room_id] = lock
+            return lock
+
+    def _dispatch_room_task(self, room_id: str, fn: Any, *args: Any) -> None:
+        """按房间串行、跨房间并行执行回复/意图判定，避免单房间阻塞全部轮询。"""
+        def _runner() -> None:
+            lock = self._get_room_lock(room_id)
+            with lock:
+                try:
+                    fn(*args)
+                except Exception as e:
+                    logger.exception("房间任务异常 [%s]: %s", self.room_name(room_id), e)
+
+        if self._async_reply:
+            self._reply_pool.submit(_runner)
+        else:
+            _runner()
 
     def _send_reply(self, room_id: str, event: dict, actor: str, user_name: str, text: str) -> None:
-        """生成并发出一条回复（@ai 显式触发与意图闸门共用）。"""
+        """生成并发出一条回复（@ai 显式触发与意图闸门共用），含持久化幂等占坑与口癖兜底清洗。"""
         eid = event.get("id", "")
-        reply = self.compose(room_id, actor, user_name, text, eid)[:MAX_REPLY_CHARS]
+        if eid and not self.memory.claim_reply_event(eid, room_id):
+            logger.info("事件已回复过，跳过重复发送 [%s] eid=%s", self.room_name(room_id), eid)
+            return
+        reply = _sanitize_reply(self.compose(room_id, actor, user_name, text, eid))[:MAX_REPLY_CHARS]
         if not reply:
+            self.memory.release_reply_event(eid)
             return
         if not self.allow_out():
+            self.memory.release_reply_event(eid)
             return
         try:
             resp = self.client.send(room_id, reply, eid if REPLY_MODE == "thread" else "")
@@ -910,7 +974,35 @@ class Bot:
             time.sleep(0.15)
         logger.debug("sweep done, %s new event(s)", total)
 
+    def _acquire_instance_lock(self, lock_path: str | None = None) -> None:
+        """单实例文件锁：防止同机误启动两个 chatto-ai-bot 进程导致双发。"""
+        if fcntl is None:
+            return
+        path = lock_path or f"{self.memory.db_path}.lock"
+        fh = open(path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fh.close()
+            raise SystemExit(f"已有另一个 chatto-ai-bot 实例正在运行（锁文件: {path}），退出防双发")
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        self._lock_fh = fh
+
+    def _release_instance_lock(self) -> None:
+        if self._lock_fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+                self._lock_fh.close()
+            except OSError:
+                pass
+            self._lock_fh = None
+
     def run(self) -> None:
+        self._acquire_instance_lock()
         logger.info("登录身份: %s (%s)", self.self_login or "?", self.self_id or "?")
         if not MENTION_RE:
             raise SystemExit("MENTION_NAMES 为空，没有可响应的提及名")
@@ -963,8 +1055,10 @@ class Bot:
                         break
                     time.sleep(0.1)
         finally:
+            self._reply_pool.shutdown(wait=True)
             self._consolidate_pool.shutdown(wait=True)
             self.memory.close()
+            self._release_instance_lock()
         logger.info("退出")
 
 
